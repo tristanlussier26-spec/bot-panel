@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import itertools
 import json
 import logging
@@ -29,10 +30,11 @@ import wavelink
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from . import links
+from . import card, links
 from .common import COLOR, SPOTIFY_URL_RE, URL_RE, channel_name, fmt_ms, missing_permissions, progress_bar, reply, search_order, source_label
 from .lavalink import LavalinkManager
-from .relay import RelayError, YoutubeRelay, pending_playable, ytdlp_available
+from .relay import (RelayError, YoutubeBlocked, YoutubeRelay, meta_of, pending_playable, pretty_version, save_account,
+                    ytdlp_available)
 
 log = logging.getLogger("plugin.ximbo")
 
@@ -71,6 +73,16 @@ ROOM_COLUMNS = ("voice_id INTEGER", "card_id INTEGER", "card_channel INTEGER")  
 PLAYLIST_MAX_TRACKS = 500
 PLAYLISTS_PER_USER = 25
 REQUEST_COOLDOWN = 60      # s entre deux demandes de contrôle d'un même membre
+ACCOUNT_STEPS = ("**Connecter un compte Google (une seule fois, 5 minutes)**\n"
+                 "1. Prends un compte Google juste pour le bot (pas ton compte principal).\n"
+                 "2. Installe l'extension « Get cookies.txt LOCALLY » (Chrome) ou « cookies.txt » (Firefox), "
+                 "permise en navigation privée.\n"
+                 "3. Fenêtre privée → connecte-toi à YouTube → va à `youtube.com/robots.txt` → exporte les cookies → "
+                 "ferme la fenêtre tout de suite.\n"
+                 "4. `/ximbo-compte` avec le fichier exporté : je te dis tout de suite si YouTube l'accepte.")
+ACCOUNT_ICONS = {"ok": "✅", "aucun": "➖", "problème": "⚠️", "expiré": "⚠️"}
+RETRY_FIRST = 120          # s : YouTube refuse le son, Ximbo réessaie tout seul après 2 min…
+RETRY_MAX = 900            # … puis 4, 8, et aux 15 min au plus
 
 
 def pl_key(name: str) -> str:
@@ -97,11 +109,18 @@ class XimboPlayer(wavelink.Player):
         self.room_id: int | None = None
         self.filter_name = "Aucun"
         self.empty_since: float | None = None
+        self.refused = False               # YouTube refuse tout : la file attend le prochain essai (ou ⏯️)
+        self.starting = False              # une relance est déjà en cours
+        self.retrying = False              # cette relance est un essai automatique (discret : pas de message par essai)
+        self.retry_at: float | None = None # heure du prochain essai automatique, montrée sur le lecteur
+        self.account: str | None = None    # état du compte Google au dernier refus (le lecteur dit quoi faire)
+        self.requeued: str | None = None   # chanson remise dans la file après un refus en pleine lecture (une seule fois)
 
     async def play(self, track: wavelink.Playable, **kwargs) -> wavelink.Playable | None:
         """Tout passe par ici (file, autoplay, titre précédent) : l'audio YouTube vient de yt-dlp, par le relais.
 
         Une chanson introuvable ou illisible est annoncée dans le salon et Ximbo passe à la suivante (5 au plus).
+        Si YouTube refuse tout, la chanson retourne dans la file et on arrête là : les suivantes échoueraient aussi.
         """
         cog = self.client.get_cog("Ximbo")
         relay = getattr(cog, "relay", None)
@@ -110,8 +129,15 @@ class XimboPlayer(wavelink.Player):
         for _ in range(5):
             try:
                 prepared = await relay.prepare(track)
+            except YoutubeBlocked:
+                self.refused = True
+                if self.queue.mode is not wavelink.QueueMode.loop or self.queue.loaded is not track:
+                    self.queue.put_at(0, track)
+                await cog.youtube_refused(self)
+                return None
             except RelayError as e:
                 log.warning("Lecture impossible de %r : %s", track.title, e)
+                self.refused = False  # YouTube a répondu (non pour cette chanson-là) : pas un refus de tout
                 if cog is not None:
                     await cog.announce(self, f"⚠️ Impossible de lire **{track.title[:80]}** ({str(e)[:120]}) : je passe au suivant.")
                 try:
@@ -121,6 +147,9 @@ class XimboPlayer(wavelink.Player):
                         await cog.refresh(self.guild, self.room_id)
                     return None
                 continue
+            self.refused, self.retry_at = False, None
+            if (back := getattr(cog, "youtube_back", None)) is not None:
+                back()  # le son revient : les autres files qui attendent repartent aussi
             return await super().play(prepared or track, **kwargs)
         if cog is not None:
             await cog.announce(self, "❌ 5 chansons de suite impossibles à lire : j'arrête. Regarde la console du bot.")
@@ -148,6 +177,27 @@ def requester_of(track: wavelink.Playable) -> int | None:
 
 def player_embed(room: dict, player: XimboPlayer | None) -> discord.Embed:
     active = player is not None and player.room_id == room["channel_id"]
+    if active and player.current is None and getattr(player, "refused", False):
+        at = getattr(player, "retry_at", None)
+        retry = (f"➜ Je réessaie tout seul <t:{int(at)}:R>.\n➜ **⏯️** pour réessayer tout de suite." if at
+                 else "➜ **⏯️** pour réessayer.")
+        kept = "tant qu'il reste du monde dans le vocal" if at else "tant que je reste dans le vocal"
+        fix = {"aucun": "\n\n🔑 **Pour que ça arrête** : un admin connecte une fois un compte Google avec "
+                        "**/ximbo-compte**.",
+               "problème": "\n\n🔑 Le fichier du compte Google est pas utilisable : **/ximbo-compte** dit pourquoi.",
+               "expiré": "\n\n🔑 Le compte Google connecté est plus valide : refais **/ximbo-compte**.",
+               "ok": "\n\n🔑 YouTube refuse même avec le compte Google connecté : refais **/ximbo-compte**, "
+                     "ou prends un autre compte."}
+        e = discord.Embed(
+            title="⛔ YouTube refuse le son en ce moment",
+            description=("Spotify donne la liste des chansons, mais le son vient de YouTube, et YouTube demande une connexion "
+                         f"au bot. Ta playlist a rien, et ta file est gardée {kept}.\n\n{retry}"
+                         + fix.get(getattr(player, "account", None), "")),
+            color=0xF59E0B,
+        )
+        e.add_field(name="En attente", value=f"{len(player.queue)} titre(s)")
+        e.set_footer(text=BRAND["name"], icon_url=BRAND["icon"])
+        return e
     if not active or player.current is None:
         e = discord.Embed(
             title="🎵 Rien en lecture",
@@ -270,8 +320,14 @@ class PanelView(discord.ui.View):
 
 
 class ControlsView(discord.ui.View):
-    def __init__(self) -> None:
+    def __init__(self, player: XimboPlayer | None = None) -> None:
         super().__init__(timeout=None)
+        if player is not None:  # boucle et autoplay en vert quand ils sont activés
+            mode = player.queue.mode
+            self.loop.style = discord.ButtonStyle.success if mode is not wavelink.QueueMode.normal else discord.ButtonStyle.secondary
+            self.loop.emoji = "🔂" if mode is wavelink.QueueMode.loop else "🔁"
+            self.autoplay.style = discord.ButtonStyle.success if player.autoplay == wavelink.AutoPlayMode.enabled \
+                else discord.ButtonStyle.secondary
 
     async def _go(self, interaction: discord.Interaction, action: str, value: str | None = None) -> None:
         await _cog(interaction).control(interaction, action, value)
@@ -468,6 +524,11 @@ class Ximbo(commands.Cog):
         self.external = os.getenv("XIMBO_LAVALINK_URI", "").strip()
         self.relay: YoutubeRelay | None = None  # lecture YouTube par yt-dlp (seulement avec le Lavalink intégré)
         self.relay_port = int(os.getenv("XIMBO_RELAY_PORT", "2334") or 2334)
+        self.spotify_search = links.SpotifySearch()  # titres écrits, sans clé d'API
+        self.covers = card.Covers()                  # pochettes du lecteur en image
+        self.retry_at: float | None = None           # prochain essai automatique quand YouTube refuse (heure)
+        self._retrier: asyncio.Task | None = None
+        self._retry_now = asyncio.Event()            # le son revient : les files qui attendent repartent tout de suite
 
     @property
     def spotify_ok(self) -> bool:
@@ -493,6 +554,8 @@ class Ximbo(commands.Cog):
                 await vc.disconnect()
         for task in self._tasks:
             task.cancel()
+        await self.spotify_search.close()
+        await self.covers.close()
         if self.relay is not None:
             await self.relay.stop()
         if self.manager is not None:
@@ -556,14 +619,122 @@ class Ximbo(commands.Cog):
             return
         self.relay = relay
 
-    async def announce(self, player: XimboPlayer, text: str) -> None:
+    async def announce(self, player: XimboPlayer, text: str, *, seconds: int = 15) -> None:
         """Un petit message qui s'efface tout seul dans le salon de contrôle du lecteur."""
         channel = player.guild.get_channel(player.room_id or 0) if player.guild else None
         if channel is not None:
             try:
-                await channel.send(text, delete_after=15)
+                await channel.send(text, delete_after=seconds)
             except discord.HTTPException:
                 pass
+
+    async def youtube_refused(self, player: XimboPlayer) -> None:
+        """Un seul message clair, au lieu d'une erreur en anglais par chanson. Le lecteur du salon le montre aussi.
+
+        Avec le réessai automatique, Ximbo repart tout seul (voir _retry_loop) ; ses propres essais restent discrets."""
+        auto = self.auto_retry(player.guild.id if player.guild else None)
+        if self.relay is not None and hasattr(self.relay, "account"):
+            player.account = self.relay.account()[0]  # le lecteur dit quoi faire pour que ça arrête
+        if auto:
+            self.schedule_retry()
+            player.retry_at = self.retry_at
+        if getattr(player, "retrying", False):  # essai automatique refusé : _retry_loop montre l'heure du prochain
+            return
+        then = (f"je réessaie tout seul <t:{int(self.retry_at)}:R>, ou **⏯️** pour réessayer tout de suite"
+                if auto and self.retry_at else "**⏯️** pour réessayer")
+        await self.announce(player, f"⛔ YouTube refuse de donner le son au bot en ce moment. Ta file est gardée "
+                                    f"(**{len(player.queue)}** titres) : {then}.", seconds=60)
+        await self.refresh(player.guild, player.room_id)
+        await self.refresh_card(player.guild, player.room_id)
+
+    def auto_retry(self, guild_id: int | None) -> bool:
+        return bool(self.cfg(guild_id).get("reessai_auto", True))
+
+    @staticmethod
+    def waiting(player: XimboPlayer) -> bool:
+        """La file attend parce que YouTube a refusé le son : rien joue, mais il reste des chansons."""
+        looped = player.queue.mode is wavelink.QueueMode.loop and player.queue.loaded is not None
+        return bool(getattr(player, "refused", False)) and player.current is None and (len(player.queue) > 0 or looped)
+
+    def keeps_waiting(self, player: wavelink.Player) -> bool:
+        """La file attend YouTube, il reste du monde dans le vocal et le réessai automatique est activé : Ximbo reste."""
+        return (isinstance(player, XimboPlayer) and self.waiting(player) and player.channel is not None
+                and any(not m.bot for m in player.channel.members) and self.auto_retry(player.guild.id))
+
+    def retry_candidates(self) -> list[XimboPlayer]:
+        """Les files qui attendent YouTube, dans un vocal où il reste du monde, avec le réessai automatique activé."""
+        return [vc for vc in self.bot.voice_clients
+                if isinstance(vc, XimboPlayer) and vc.room_id is not None and not vc.starting and self.keeps_waiting(vc)]
+
+    def schedule_retry(self) -> None:
+        """Lance la boucle des essais automatiques, si elle roule pas déjà."""
+        if self._retrier is None or self._retrier.done():
+            self.retry_at = time.time() + RETRY_FIRST
+            self._retry_now.clear()
+            self._retrier = asyncio.create_task(self._retry_loop(RETRY_FIRST))
+            self._tasks = [t for t in self._tasks if not t.done()] + [self._retrier]  # arrêtée avec le cog
+
+    async def show_next_retry(self) -> None:
+        """L'heure du prochain essai sur le lecteur et la carte de chaque file qui attend."""
+        for player in self.retry_candidates():
+            player.retry_at = self.retry_at
+            await self.refresh(player.guild, player.room_id)
+            await self.refresh_card(player.guild, player.room_id)
+
+    def youtube_back(self) -> None:
+        """Une chanson vient d'avoir son son : les files qui attendent repartent sans attendre leur prochain essai."""
+        if self._retrier is not None and not self._retrier.done():
+            self._retry_now.set()
+
+    async def _retry_loop(self, wait: int) -> None:
+        """YouTube refuse le son : Ximbo réessaie tout seul, de plus en plus espacé (2, 4, 8, puis aux 15 min).
+
+        Une file à la fois, donc une seule demande à YouTube par essai, peu importe le nombre de salons qui attendent.
+        Dès que le son revient, toutes les files qui attendent repartent. Rien dans un vocal vide : Ximbo le quitte."""
+        try:
+            while True:
+                try:
+                    await asyncio.wait_for(self._retry_now.wait(), max(0.0, (self.retry_at or 0) - time.time()))
+                except TimeoutError:
+                    pass
+                self._retry_now.clear()
+                waiting = self.retry_candidates()
+                if not waiting or self.relay is None or not self.relay.running:
+                    return
+                first = waiting[0]
+                await self.restart_queue(first, auto=True)
+                if first.refused:
+                    wait = min(wait * 2, RETRY_MAX)  # toujours refusé : on attend plus longtemps
+                else:
+                    for player in self.retry_candidates():  # le son revient : les autres files repartent aussi
+                        await self.restart_queue(player, auto=True)
+                    if not self.retry_candidates():
+                        return
+                    wait = RETRY_FIRST  # refusé de nouveau aussitôt : YouTube hésite
+                self.retry_at = time.time() + wait
+                await self.show_next_retry()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001  (tâche de fond : personne d'autre verrait l'erreur)
+            log.exception("Réessai automatique raté")
+        finally:
+            self.retry_at = None
+
+    def background(self, coro) -> None:
+        """Lance une tâche sans attendre : Discord laisse 3 s pour répondre à un bouton, trouver le son en prend plus."""
+        self._tasks = [t for t in self._tasks if not t.done()] + [asyncio.create_task(coro)]
+
+    async def restart_queue(self, player: XimboPlayer, *, auto: bool = False) -> None:
+        """⏯️ quand rien joue, ou un essai automatique : la prochaine chanson de la file."""
+        player.starting, player.requeued, player.retrying = True, None, auto
+        try:
+            await player.play(player.queue.get())
+        except wavelink.QueueEmpty:
+            pass
+        except Exception:  # noqa: BLE001  (tâche de fond : personne d'autre verrait l'erreur)
+            log.exception("Relance de la file ratée")
+        finally:
+            player.starting = player.retrying = False
 
     @commands.Cog.listener()
     async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload) -> None:
@@ -580,16 +751,27 @@ class Ximbo(commands.Cog):
 
     def youtube_status(self) -> str:
         if self.relay is not None and self.relay.running:
-            return "✅ par yt-dlp"
+            version = pretty_version(self.relay.version)
+            if self.relay.blocked:
+                then = f", prochain essai automatique dans {max(1, round((self.retry_at - time.time()) / 60))} min" \
+                    if self.retry_at else ""
+                return f"⛔ YouTube refuse le son au bot (yt-dlp {version}, mise à jour vérifiée aux heures{then})"
+            known = len(self.relay.memory) if hasattr(self.relay, "memory") else 0
+            return f"✅ par yt-dlp {version}" + (f" · {known} chanson(s) déjà trouvée(s) sur YouTube" if known else "")
         if self.external:
             return "par le Lavalink externe"
         return "⚠️ par Lavalink seulement (yt-dlp pas installé)" if not ytdlp_available() else "⏳ en attente"
 
     def panel_info(self, guild_id: int) -> list[tuple[str, str]]:
         count = sum(1 for g in self.rooms.values() if g == guild_id)
-        search = "configurée" if self.spotify_ok else "pas configurée : les titres sont cherchés sur YouTube Music"
-        return [("Lavalink", self.lavalink_status()), ("Lecture YouTube", self.youtube_status()),
-                ("Recherche Spotify", search), ("Salons musique", str(count))]
+        search = "✅ avec ta clé d'API" if self.spotify_ok else "✅ sans clé d'API" if links.spotifyscraper_available() else \
+            "⚠️ spotifyscraper pas installé : les titres sont cherchés sur YouTube Music"
+        info = [("Lavalink", self.lavalink_status()), ("Lecture YouTube", self.youtube_status())]
+        if self.relay is not None and self.relay.running and hasattr(self.relay, "account"):
+            state, text = self.relay.account()
+            info.append(("Compte Google pour YouTube", f"{ACCOUNT_ICONS.get(state, '')} {text}"
+                         + ("" if state == "ok" else " (si YouTube refuse : /ximbo-compte)")))
+        return info + [("Recherche Spotify", search), ("Salons musique", str(count))]
 
     # ---------------- outils ----------------
     async def room(self, channel_id: int) -> dict | None:
@@ -648,18 +830,61 @@ class Ximbo(commands.Cog):
         channel = guild.get_channel(room_id)
         if room is None or not isinstance(channel, discord.TextChannel):
             return
-        embed = player_embed(room, self.player_for(guild, room_id))
+        player = self.player_for(guild, room_id)
+        mine = player if player is not None and player.room_id == room_id else None
+        picture = await self.player_picture(guild, mine)
+        embed = None if picture else player_embed(room, player)
+
+        def look() -> dict:  # un discord.File se lit une seule fois : un neuf par envoi
+            if picture:
+                return {"content": picture[1], "embed": None, "view": ControlsView(mine),
+                        "attachments": [discord.File(io.BytesIO(picture[0]), "ximbo.jpg")]}
+            return {"content": None, "embed": embed, "view": ControlsView(mine), "attachments": []}
         try:
             if room["message_id"]:
-                await channel.get_partial_message(room["message_id"]).edit(embed=embed)
+                await channel.get_partial_message(room["message_id"]).edit(**look())
                 return
         except discord.NotFound:
             pass
         except discord.HTTPException as e:
             log.warning("Lecteur du salon %s pas mis à jour : %s", room_id, e)
             return
-        msg = await channel.send(embed=embed, view=ControlsView())  # le message du lecteur a été effacé : on le refait
+        fresh = look()  # le message du lecteur a été effacé : on le refait
+        if files := fresh.pop("attachments"):
+            fresh["files"] = files
+        if fresh["embed"] is None:
+            del fresh["embed"]
+        msg = await channel.send(**fresh)
         await self.db.run("UPDATE rooms SET message_id = ? WHERE channel_id = ?", (msg.id, room_id))
+
+    async def player_picture(self, guild: discord.Guild, player: XimboPlayer | None) -> tuple[bytes, str | None] | None:
+        """Le lecteur en image (pochette, titre, artiste, demandé par, volume, à suivre, progression) quand une chanson
+        joue ; None pour le lecteur en texte (rien ne joue, Pillow manque, ou option désactivée)."""
+        if player is None or player.current is None or not card.available() \
+                or not self.cfg(guild.id).get("lecteur_image", True):
+            return None
+        t = player.current
+        req = requester_of(t)
+        member = guild.get_member(req) if req else None
+        upcoming = next(iter(player.queue), None)
+        mode = player.queue.mode
+        info = card.NowPlaying(
+            title=t.title, artist=t.author, cover=await self.covers.get(t.artwork),
+            requester=(member.display_name if member else "Quelqu'un") if req else None,
+            volume=player.volume, position=player.position, length=t.length or 0, paused=player.paused,
+            live=t.is_stream, queued=len(player.queue), source=source_label(t).split(" · ")[0],
+            next_up=f"{upcoming.title} — {upcoming.author}" if upcoming is not None else
+            "Recommandations (autoplay)" if player.autoplay == wavelink.AutoPlayMode.enabled else None,
+            effect=player.filter_name if player.filter_name != "Aucun" else None,
+            loop="Titre" if mode is wavelink.QueueMode.loop else "File" if mode is wavelink.QueueMode.loop_all else None)
+        try:
+            data = await asyncio.to_thread(card.render, info)
+        except Exception:  # noqa: BLE001  (une image ratée laisse le lecteur en texte)
+            log.exception("Lecteur en image raté : lecteur en texte")
+            return None
+        readable = card.fully_drawable(t.title) and card.fully_drawable(t.author)
+        return data, None if readable else f"▶️ **{discord.utils.escape_markdown(t.title[:200])}** — " \
+                                           f"{discord.utils.escape_markdown(t.author[:100])}"
 
     async def search(self, query: str, guild_id: int) -> wavelink.Search | links.LinkResult:
         query = query.strip()
@@ -668,6 +893,10 @@ class Ximbo(commands.Cog):
                 return await links.resolve(query, limit=PLAYLIST_MAX_TRACKS)
             except links.LinkError as e:
                 raise UserError(f"❌ {e}") from e
+        if (self.relay is not None and self.relay.running and not self.spotify_ok and not URL_RE.match(query)
+                and self.cfg(guild_id).get("recherche", "spotify") == "spotify"):
+            if songs := await self.spotify_search.find(query):  # un titre écrit : Spotify d'abord, comme pour les liens
+                return [pending_playable(m, port=self.relay_port) for m in songs]
         if SPOTIFY_URL_RE.match(query) and not self.spotify_ok:
             raise UserError("Les liens Spotify sont pas encore configurés : l'admin du bot doit remplir "
                             "XIMBO_SPOTIFY_ID et XIMBO_SPOTIFY_SECRET (onglet Variables). Écris plutôt le titre.")
@@ -1005,6 +1234,12 @@ class Ximbo(commands.Cog):
 
     async def player_action(self, player: XimboPlayer, action: str, value: str | None) -> None:
         if action == "pause":
+            looped = player.queue.mode is wavelink.QueueMode.loop and player.queue.loaded is not None
+            if player.current is None and (len(player.queue) or looped):  # la file attend (YouTube a refusé)
+                if player.starting:
+                    raise UserError("J'essaie déjà de repartir la musique : donne-moi quelques secondes.")
+                self.background(self.restart_queue(player))
+                return
             await player.pause(not player.paused)
         elif action == "skip":
             if not player.current:
@@ -1092,8 +1327,7 @@ class Ximbo(commands.Cog):
     async def on_wavelink_track_start(self, payload: wavelink.TrackStartEventPayload) -> None:
         if isinstance(payload.player, XimboPlayer):
             if self.relay is not None and len(payload.player.queue):  # la suivante est prête quand celle-ci finit
-                self._tasks.append(asyncio.create_task(self.relay.warm(payload.player.queue[0])))
-                self._tasks = [t for t in self._tasks if not t.done()]
+                self.background(self.relay.warm(payload.player.queue[0]))
             self.votes.pop(payload.player.guild.id, None)   # nouveau titre : les votes repartent à zéro
             await self.refresh(payload.player.guild, payload.player.room_id)
             await self.refresh_card(payload.player.guild, payload.player.room_id)
@@ -1109,11 +1343,21 @@ class Ximbo(commands.Cog):
     @commands.Cog.listener()
     async def on_wavelink_track_exception(self, payload: wavelink.TrackExceptionEventPayload) -> None:
         player = payload.player
+        if isinstance(player, XimboPlayer) and self.relay is not None and self.relay.blocked:
+            song = player.queue.loaded  # pas payload.track : Lavalink la refait sans le titre ni l'artiste de Spotify
+            if song is not None and meta_of(song) is not None and player.requeued != song.identifier:
+                player.requeued = song.identifier  # YouTube a coupé cette chanson : elle retourne dans la file, et le
+                if player.queue.mode is not wavelink.QueueMode.loop:  # prochain essai (tout de suite) dira s'il refuse encore
+                    player.queue.put_at(0, song)
+                return
         if isinstance(player, XimboPlayer) and (channel := player.guild.get_channel(player.room_id or 0)):
             await channel.send(f"⚠️ Lecture impossible : **{payload.track.title}** (je passe au suivant)", delete_after=10)
 
     @commands.Cog.listener()
     async def on_wavelink_inactive_player(self, player: wavelink.Player) -> None:
+        if self.keeps_waiting(player):  # rien joue parce que YouTube refuse : Ximbo attend le prochain essai, il part pas
+            log.debug("Inactif, mais la file attend YouTube : Ximbo reste dans le vocal")
+            return
         await self.end_session(player.guild, getattr(player, "room_id", None), player)
 
     @commands.Cog.listener()
@@ -1147,6 +1391,12 @@ class Ximbo(commands.Cog):
                     await self.refresh(vc.guild, vc.room_id, force=False)
             except Exception:  # noqa: BLE001
                 log.exception("ticker")
+        try:
+            if (self._retrier is None or self._retrier.done()) and self.retry_candidates():
+                self.schedule_retry()  # ex. : du monde revient dans le vocal d'une file qui attend YouTube
+                await self.show_next_retry()
+        except Exception:  # noqa: BLE001
+            log.exception("ticker (réessai)")
 
     @ticker.before_loop
     async def _before_ticker(self) -> None:
@@ -1469,6 +1719,41 @@ class Ximbo(commands.Cog):
         if self.manager is not None and (versions := self.manager.state.get("versions")):
             e.add_field(name="Versions", value=", ".join(f"{k} {v}" for k, v in versions.items()), inline=False)
         await reply(interaction, embed=e)
+
+
+    @app_commands.command(name="ximbo-compte", description="Connecte un compte Google pour que YouTube donne le son au bot")
+    @app_commands.describe(fichier="Les cookies de YouTube exportés du compte du bot (sans fichier : les étapes)")
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.guild_only()
+    async def compte(self, interaction: discord.Interaction, fichier: discord.Attachment | None = None) -> None:
+        if self.relay is None or not self.relay.running or not hasattr(self.relay, "account"):
+            await reply(interaction, "❌ Ici, Ximbo lit pas YouTube lui-même (Lavalink externe) : rien à connecter.")
+            return
+        if fichier is None:
+            state, text = self.relay.account()
+            await reply(interaction, f"{ACCOUNT_ICONS.get(state, '')} {text}\n\n{ACCOUNT_STEPS}")
+            return
+        if fichier.size > 1_000_000:
+            await reply(interaction, "❌ Trop gros pour un fichier de cookies.")
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        problem = await asyncio.to_thread(save_account, self.relay.cache_dir, await fichier.read())
+        if problem:
+            await reply(interaction, f"❌ Fichier pas gardé : {problem}.\n\n{ACCOUNT_STEPS}")
+            return
+        log.info("Compte Google pour YouTube : nouveau fichier de cookies reçu par /ximbo-compte")
+        why = await self.relay.try_youtube()
+        if why is not None:
+            await reply(interaction, f"⚠️ Compte gardé, mais {why}. Refais l'export (étape 3) ou prends un autre compte.")
+            return
+        waiting = self.retry_candidates()
+        if self._retrier is not None and not self._retrier.done():
+            self.youtube_back()
+        else:
+            for player in waiting:
+                self.background(self.restart_queue(player, auto=True))
+        await reply(interaction, "✅ Compte Google connecté : YouTube donne le son."
+                    + (" Les files qui attendaient repartent." if waiting else ""))
 
 
 async def setup(bot: commands.Bot) -> None:

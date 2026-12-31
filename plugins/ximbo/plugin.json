@@ -2,7 +2,7 @@
   "format": 1,
   "id": "ximbo",
   "name": "Ximbo (musique Spotify)",
-  "version": "1.2.1",
+  "version": "1.4.1",
   "description": "Bot musique : /ximbo on dans le clavardage d'un vocal (ou le bouton « Créer mon bot musique ») donne à chaque membre son salon de contrôle privé, et une carte « en lecture » dans le vocal. Titres, playlists et albums Spotify ou Deezer (sans clé d'API), YouTube et SoundCloud ; l'audio YouTube passe par yt-dlp. Lecteur à boutons, file, boucle, autoplay, filtres, contrôleurs invités, playlists perso. Lavalink s'installe au premier démarrage (prévois 1 Go de RAM).",
   "author": "tristanlussier26-spec",
   "runtime": "discord.py",
@@ -10,7 +10,7 @@
   "intents": ["message_content"],
   "variables": [
     {"key": "XIMBO_SPOTIFY_ID", "label": "Spotify : Client ID", "required": false,
-     "help": "Facultatif : sert juste à chercher les titres tapés sur Spotify (developer.spotify.com/dashboard › Create app). Les liens Spotify (playlists, albums) marchent sans."},
+     "help": "Facultatif : Ximbo cherche déjà les titres et lit les liens Spotify sans clé. Avec ta clé, les titres écrits passent par l'API officielle (developer.spotify.com/dashboard › Create app)."},
     {"key": "XIMBO_SPOTIFY_SECRET", "label": "Spotify : Client Secret", "secret": true, "required": false,
      "help": "Le « Client secret » de la même application Spotify."},
     {"key": "XIMBO_JAVA_MB", "label": "Mémoire de Lavalink (Mo)", "required": false,
@@ -33,7 +33,10 @@
        {"key": "recherche", "label": "Quand on tape un titre, chercher sur", "type": "select", "default": "spotify",
         "choices": [["spotify", "Spotify"], ["youtube_music", "YouTube Music"], ["soundcloud", "SoundCloud"]]},
        {"key": "volume", "label": "Volume de départ (%)", "type": "int", "default": 60, "min": 0, "max": 150},
-       {"key": "quitter_minutes", "label": "Quitter après X minutes sans musique ou seul", "type": "int", "default": 5, "min": 1, "max": 60}
+       {"key": "quitter_minutes", "label": "Quitter après X minutes sans musique ou seul", "type": "int", "default": 5, "min": 1, "max": 60},
+       {"key": "lecteur_image", "label": "Lecteur en image (pochette, titre, demandé par, volume, progression)", "type": "bool", "default": true},
+       {"key": "reessai_auto", "label": "Réessayer tout seul quand YouTube refuse le son", "type": "bool", "default": true,
+        "help": "La file est gardée et Ximbo réessaie après 2, 4, 8, puis aux 15 minutes, tant que quelqu'un est dans le vocal. ⏯️ réessaie tout de suite."}
      ]}
   ]
 }

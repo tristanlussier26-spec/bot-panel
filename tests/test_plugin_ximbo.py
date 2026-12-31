@@ -147,7 +147,7 @@ async def test_ximbo_plugin_loads_in_bot_ng(tmp_path):
 
         cog = bot.get_cog("Ximbo")
         info = dict(cog.panel_info(1))
-        assert info["Salons musique"] == "0" and info["Recherche Spotify"].startswith("pas configurée")
+        assert info["Salons musique"] == "0" and info["Recherche Spotify"] == "✅ sans clé d'API"
         assert "Lecture YouTube" in info
         assert "⏳" in info["Lavalink"]
         # Pas encore prêt : message clair au lieu d'une erreur

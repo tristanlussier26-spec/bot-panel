@@ -1,9 +1,8 @@
-"""Liens Spotify et Deezer : la liste des chansons, comme bot LeQueb, sans clé d'API.
+"""Spotify et Deezer : la liste des chansons d'un lien, et la recherche d'un titre écrit, sans clé d'API.
 
-Spotify et Deezer ne diffusent pas leur audio : on lit le titre et l'artiste de chaque chanson, puis Ximbo la cherche
-sur YouTube au moment de la jouer (voir relay.py). Depuis février 2026, l'API officielle de Spotify ne donne plus le
-contenu des playlists aux nouvelles apps : spotifyscraper lit plutôt les pages publiques de Spotify (celles qu'on
-intègre dans un site), comme le fait bot LeQueb. Deezer a une API publique, sans clé.
+Spotify et Deezer ne diffusent pas leur audio aux bots : on lit le titre et l'artiste de chaque chanson, puis Ximbo la
+cherche sur YouTube au moment de la jouer (voir relay.py). spotifyscraper lit les pages publiques de Spotify (celles
+qu'on intègre dans un site), comme le fait bot LeQueb. Deezer a une API publique, sans clé.
 """
 from __future__ import annotations
 
@@ -106,6 +105,30 @@ async def spotify(kind: str, ident: str, *, limit: int) -> LinkResult:
     except Exception as e:  # noqa: BLE001  (réseau, page changée, lien privé…)
         log.warning("Lien Spotify %s/%s illisible : %r", kind, ident, e)
         raise LinkError("Spotify refuse ce lien ou il est privé : vérifie que la playlist est **publique**.") from e
+
+
+class SpotifySearch:
+    """Un titre écrit dans le salon : on le cherche sur Spotify d'abord. Un seul client, pour garder son jeton anonyme."""
+
+    def __init__(self) -> None:
+        self._client = None
+
+    async def find(self, query: str, limit: int = 8) -> list[dict]:
+        """Les chansons trouvées, ou une liste vide si Spotify ne répond pas (Ximbo cherche alors sur YouTube Music)."""
+        try:
+            if self._client is None:
+                from spotify_scraper import AsyncSpotifyClient
+                self._client = AsyncSpotifyClient(timeout=8)
+            found = await self._client.search(query, types=("track",), limit=limit)
+        except Exception as e:  # noqa: BLE001  (librairie absente, réseau, page changée…)
+            log.warning("Recherche Spotify ratée pour %r : %r", query, e)
+            return []
+        return [s for s in (_spotify_song(t) for t in found.tracks) if s]
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
 
 
 # ---------------------------------------------------------------- Deezer

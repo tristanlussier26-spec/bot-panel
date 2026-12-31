@@ -2,6 +2,8 @@
 wavelink>=3.5.2,<4
 # L'audio YouTube : yt-dlp, comme bot LeQueb. Ximbo le met à jour chaque jour, et télécharge lui-même deno
 # (moteur JavaScript pour les défis de YouTube, 42 Mo : trop gros pour le /tmp de 64 Mo où pip travaille).
-yt-dlp[default]>=2026.10.26
+yt-dlp[default]>=2026.12.12
 # Les liens Spotify (playlists, albums) sans clé d'API
 spotifyscraper>=3.9,<4
+# Le lecteur en image (pochette, progression)
+Pillow>=10
