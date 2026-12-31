@@ -7,4 +7,5 @@ aiosqlite>=0.20   # tests du plugin NationsGlory
 wavelink>=3.5.2   # tests du plugin Ximbo
 yt-dlp[default]>=2026.12.12   # tests du plugin Ximbo (audio YouTube)
 spotifyscraper>=3.9,<4   # tests du plugin Ximbo (liens Spotify)
+ytmusicapi>=1.11,<2   # tests du plugin Ximbo (YouTube Music)
 Pillow>=10   # tests du plugin Ximbo (lecteur en image)

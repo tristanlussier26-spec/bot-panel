@@ -9,7 +9,8 @@ Les pistes données à Lavalink sont des pistes « http » encodées ici (format
 et la durée. Côté bot, la piste garde sa source d'origine (« youtube » + l'identifiant de la vidéo), pour l'autoplay.
 
 C'est la chanson de Spotify (titre, artiste, durée) qui décide de la vidéo, pas l'ordre des résultats de YouTube : voir
-match_score. La vidéo choisie est gardée sur le disque du bot (VideoMemory) : une playlist rejouée ne refait pas ses
+match_score. On cherche d'abord dans les chansons de YouTube Music (le catalogue des maisons de disques, avec l'artiste et
+la durée), puis dans YouTube au complet, où il y a aussi des covers, du karaoké et des spectacles filmés. La vidéo choisie est gardée sur le disque du bot (VideoMemory) : une playlist rejouée ne refait pas ses
 recherches. Et quand YouTube refuse tout (« Sign in to confirm you're not a bot »), on arrête d'insister : YoutubeBlocked.
 """
 from __future__ import annotations
@@ -64,7 +65,7 @@ DENO_GITHUB_ZIP = "https://github.com/denoland/deno/releases/download/{tag}/deno
 DENO_KNOWN = "v2.9.8"  # si on arrive pas à savoir la dernière version
 DENO_ARCHES = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
 SEARCH_COUNT = 10         # une seule requête, peu importe le nombre
-MATCH = 2                 # version du choix de la vidéo (avant la 1.3 : selon la durée seulement, donc souvent la mauvaise)
+MATCH = 3                 # version du choix de la vidéo (2 = 1.3 à 1.4.1 : prenait un cover si l'original sortait pas sur YouTube)
 CACHE_SIZE = 300
 MEMORY_FILE = "videos.json"   # la vidéo choisie pour chaque chanson, dans le dossier de données du plugin
 MEMORY_SIZE = 5000            # chansons retenues (~350 Ko)
@@ -423,6 +424,14 @@ def _extract(video_id: str, cache_dir: Path) -> dict:
         return ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False) or {}
 
 
+def _search_songs(query: str, count: int = SEARCH_COUNT) -> list[dict]:
+    """Les chansons (pas les vidéos) de YouTube Music : le vrai enregistrement, avec le nom de l'artiste et la durée."""
+    from ytmusicapi import YTMusic
+    return [{"id": e["videoId"], "duration": e.get("duration_seconds"), "title": e.get("title"),
+             "channel": ", ".join(a["name"] for a in e.get("artists") or () if a.get("name"))}
+            for e in YTMusic().search(query, filter="songs", limit=count) if e.get("videoId")]
+
+
 # ---------------------------------------------------------------- la bonne vidéo
 PLAIN = str.maketrans({"ø": "o", "œ": "oe", "æ": "ae", "ß": "ss", "ł": "l", "đ": "d"})  # NFKD ne les décompose pas
 # « (feat. X) », « - Remastered 2011 », « - Radio Edit »… : Spotify l'écrit, YouTube presque jamais
@@ -434,6 +443,11 @@ EXTRA_RE = re.compile(
 OTHER_VERSION = {"live", "cover", "karaoke", "instrumental", "remix", "nightcore", "slowed", "sped", "8d", "acoustic",
                  "acoustique", "ukulele", "reaction", "tutorial", "tuto", "parodie", "parody", "mashup", "gala", "concert",
                  "spectacle", "teaser"}
+# Jamais l'enregistrement original : on passe la chanson plutôt que de jouer ça (« cover » : sauf par l'artiste lui-même)
+NOT_THE_SONG = {"karaoke", "instrumental", "nightcore", "slowed", "sped", "8d", "reaction", "tutorial", "tuto", "parodie",
+                "parody", "mashup"}
+COVER = {"cover", "covers", "reprise"}
+LEAD_RE = re.compile(r"\s+(?:[-–—|]|//)\s+")  # « Artiste - Titre »
 NEUTRAL = {"official", "officiel", "officielle", "video", "videoclip", "clip", "music", "audio", "lyric", "lyrics", "paroles",
            "visualizer", "hd", "hq", "4k", "topic", "vevo"}
 
@@ -460,8 +474,10 @@ def _covered(wanted: list[str], found: list[str]) -> float:
     return hits / len(whole)
 
 
-def match_score(entry: dict, title: str, author: str | None, length_ms: int | None) -> float | None:
-    """À quel point cette vidéo est la chanson demandée. None = c'est une autre chanson."""
+def match_score(entry: dict, title: str, author: str | None, length_ms: int | None, *, songs: bool = False) -> float | None:
+    """À quel point cette vidéo est la chanson demandée. None = c'est une autre chanson, ou quelqu'un d'autre qui la chante.
+
+    songs : résultats de YouTube Music, où « channel » est l'artiste de l'enregistrement : il doit être le bon."""
     wanted = plain_words(EXTRA_RE.sub("", title)) or plain_words(title)
     found = plain_words(entry.get("title"))
     if not wanted or not found or (covered := _covered(wanted, found)) < 0.75:
@@ -471,6 +487,11 @@ def match_score(entry: dict, title: str, author: str | None, length_ms: int | No
 
     def said(words: list[str]) -> bool:  # « JayScott89 » contient « Jay Scøtt », mais « M » doit être un mot à part
         return any(name in ("".join(words) if len(name) > 3 else words) for name in names)
+    if songs and names and not said(channel):
+        return None
+    extra = set(found) - set(plain_words(title))
+    if extra & NOT_THE_SONG or (extra & COVER and not said(channel)):
+        return None
     by_artist = said(found) or said(channel)
     want, duration = (length_ms or 0) / 1000, float(entry.get("duration") or 0)
     gap = abs(duration - want) if want and duration else None
@@ -485,14 +506,20 @@ def match_score(entry: dict, title: str, author: str | None, length_ms: int | No
     if gap is not None:
         score += 25 if gap <= 3 else 18 if close else 8 if gap <= 20 else 0 if gap <= 90 else -15
     versions = (OTHER_VERSION & set(found)) ^ (OTHER_VERSION & set(plain_words(title)))
+    lead = LEAD_RE.split(str(entry.get("title")), maxsplit=1)
+    if len(lead) > 1 and not said(channel):  # « Triton - Libérez-nous des libéraux (Loco Locass) » : c'est Triton qui chante
+        first = [w for w in plain_words(lead[0]) if w not in NEUTRAL]
+        if first and not said(first) and _covered(wanted, first) < 0.5:
+            score -= 40
     return score - 25 * min(2, len(versions))
 
 
-def pick(entries: list[dict], length_ms: int | None, title: str, author: str | None = None) -> str | None:
+def pick(entries: list[dict], length_ms: int | None, title: str, author: str | None = None, *,
+         songs: bool = False) -> str | None:
     """La vidéo de cette chanson, ou None : mieux vaut passer une chanson que jouer la mauvaise."""
     best = None
     for rank, entry in enumerate(e for e in entries if e.get("id") and not e.get("live")):
-        score = match_score(entry, title, author, length_ms)
+        score = match_score(entry, title, author, length_ms, songs=songs)
         if score is not None and (best is None or score - rank / 2 > best[0]):
             best = (score - rank / 2, entry["id"])
     return best[1] if best else None
@@ -800,8 +827,19 @@ class YoutubeRelay:
                 log.warning("Recherche YouTube ratée pour %r : %s", query, _short(e))
                 raise RelayError(f"recherche YouTube ratée ({_short(e)})") from e
 
-    async def find(self, meta: dict) -> str:
-        """La vidéo YouTube de cette chanson (titre, artiste et durée de Spotify ou Deezer) : déjà choisie, sinon cherchée."""
+    async def _search_music(self, query: str) -> list[dict] | None:
+        """Les chansons de YouTube Music. None = il répond pas en ce moment (on cherche sur YouTube, sans le retenir)."""
+        async with self._workers:
+            try:
+                return await asyncio.to_thread(_search_songs, query)
+            except Exception as e:  # noqa: BLE001  (réseau, page changée, librairie absente…)
+                log.warning("Recherche YouTube Music ratée pour %r : %s", query, _short(e))
+                return None
+
+    async def find(self, meta: dict, *, skip: str | None = None) -> str:
+        """La vidéo YouTube de cette chanson (titre, artiste et durée de Spotify ou Deezer) : déjà choisie, sinon cherchée.
+
+        skip : une vidéo qui se lit pas, à pas reprendre."""
         key = memory_key(meta)
         if video := self.memory.get(key):
             return video
@@ -810,16 +848,22 @@ class YoutubeRelay:
                 return video
             title, author, length_ms = str(meta.get("title") or ""), meta.get("author") or None, meta.get("length") or None
             query = str(meta.get("query") or search_query(author, title))
+            music = await self._search_music(f"{(author or '').split(',')[0]} {title}".strip())
+            if video := pick([e for e in music or [] if e["id"] != skip], length_ms, title, author, songs=True):
+                self.memory.put(key, video)
+                await self.memory.save()
+                return video
             await self._deno_ready()
-            video = None
             for attempt in dict.fromkeys((query, f"{author or ''} {title}".strip())):  # sans « audio » si rien ne colle
-                video = pick(await self._search_youtube(attempt), length_ms, title, author)
+                found = [e for e in await self._search_youtube(attempt) if e.get("id") != skip]
+                video = pick(found, length_ms, title, author)
                 if video is not None:
                     break
             if video is None:
                 raise RelayError("pas trouvée sur YouTube")
-            self.memory.put(key, video)
-            await self.memory.save()
+            if music is not None:  # sinon, on redemandera à YouTube Music la prochaine fois
+                self.memory.put(key, video)
+                await self.memory.save()
             return video
 
     async def _extract_info(self, video_id: str) -> dict:
@@ -870,19 +914,19 @@ class YoutubeRelay:
         meta = meta_of(track)
         if meta is None:
             return None
-        video, known = await self._video_of(meta)
+        video, _ = await self._video_of(meta)
         try:
             stream = await self.stream(video)
         except YoutubeBlocked:
             raise
         except RelayError as e:
-            if not known or meta.get("origin") not in MIRRORED:
+            if meta.get("origin") not in MIRRORED:
                 raise
-            # vidéo retirée de YouTube (ou rendue privée) depuis qu'on l'a choisie : on en cherche une autre
+            # vidéo retirée de YouTube, privée ou bloquée ici : on en cherche une autre
             log.info("La vidéo %s de « %s » se lit plus (%s) : nouvelle recherche", video, meta.get("title"), e)
             if self.memory.get(key := memory_key(meta)) == video:
                 self.memory.forget(key)
-            video = await self.find(meta)
+            video = await self.find(meta, skip=video)
             stream = await self.stream(video)
         meta["video"], meta["match"] = video, MATCH
         meta["length"] = meta.get("length") or stream.length

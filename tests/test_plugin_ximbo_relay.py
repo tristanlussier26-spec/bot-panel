@@ -174,6 +174,83 @@ def test_ytdlp_format_prefers_direct_opus():
     assert chosen[0]["format_id"] == "140"  # pas de webm : le m4a direct, jamais le HLS
 
 
+@pytest.fixture(autouse=True)
+def no_music(monkeypatch):
+    """YouTube Music répond, mais sans résultat (jamais le vrai réseau dans les tests)."""
+    async def nothing(self, query):
+        return []
+    monkeypatch.setattr(R.YoutubeRelay, "_search_music", nothing)
+
+
+def found(*rows):
+    return [{"id": i, "title": t, "channel": c, "duration": d, "live": False} for i, t, c, d in rows]
+
+
+# Les vrais résultats de YouTube (30 décembre 2026) : l'original y est pas, ou pas en premier
+@pytest.mark.parametrize("title, artist, seconds, rows, good", [
+    ("Comme dans l'temps", "Kaïn", 167, [("zZU7wTcg698", "Embarque ma belle", "Kaïn", 233),
+                                          ("V6ZRxyN45dk", "kaincomme dans l'temps cover", "Keven Nadeau", 175)], None),
+    ("Take Me Home", "Jay Scøtt", 186, [("aaaaaaaaaaa", "Take me Home Jay scott cover", "Tristan Cyr ", 174)], None),
+    ("DOWN", "Jay Scøtt", 163, [("gBoSpb4gnpg", "JayScott89 - Jay Scøtt - DOWN (Version karaoké)", "JayScott89", 176)], None),
+    ("J'te gâte all dressed", "Bleu Jeans Bleu", 246,
+     [("bbbbbbbbbbb", "J'te gâte All dressed / What's Up Burma Street Band -  Bleu Jeans Bleu et 4 Non Blondes Cover",
+       "Burma Street Band", 263)], None),
+    ("Libérez-Nous Des Libéraux", "Loco Locass", 364,
+     [("2fUjyldeCKk", "Triton - Libérez-Nous Des Libéraux (Loco Locass)", "Triton Music Band", 355),
+      ("azy-dUhf6yo", "Loco Locass - Libérez-nous des libéraux - TRENTE", "Audiogram", 301)], "azy-dUhf6yo"),
+    ("Hallelujah (Cover)", "Jay Scøtt", 200, [("ccccccccccc", "Jay Scøtt - Hallelujah (cover)", "JayScott89", 201)], "ccccccccccc"),
+])
+def test_covers_are_not_the_song(title, artist, seconds, rows, good):
+    assert R.pick(found(*rows), seconds * 1000, title, artist) == good
+
+
+def test_youtube_music_needs_the_right_artist():
+    rows = found(("karaokexxxx", "Comme dans l'temps", "Karaoké Québec", 167), ("oMO_v_SWP04", "Comme dans l'temps", "Kaïn", 168),
+                 ("nzXequdJJPk", "Adam et Ève", "Kaïn", 200))
+    assert R.pick(rows, 167_000, "Comme dans l'temps", "Kaïn", songs=True) == "oMO_v_SWP04"
+    assert R.pick(rows[:1], 167_000, "Comme dans l'temps", "Kaïn", songs=True) is None
+
+
+async def test_youtube_music_first_then_youtube(tmp_path):
+    meta = links.song("spotify", title="Comme dans l'temps", artists="Kaïn, Invité", length_ms=167_000, uri=None, ident="k" * 22)
+    music = found(("oMO_v_SWP04", "Comme dans l'temps", "Kaïn", 168))
+    youtube = found(("yyyyyyyyyyy", "Kaïn - Comme dans l'temps", "Kaïn", 168))
+    asked = []
+
+    def relay(songs):
+        rel = R.YoutubeRelay(tmp_path / str(len(asked)), port=0, auto_update=False)
+
+        async def search_music(query):
+            asked.append(("music", query))
+            return songs
+
+        async def search_youtube(query):
+            asked.append(("youtube", query))
+            return youtube
+        rel._search_music, rel._search_youtube = search_music, search_youtube
+        return rel
+    rel = relay(music)
+    assert await rel.find(meta) == "oMO_v_SWP04" and asked == [("music", "Kaïn Comme dans l'temps")]
+    assert rel.memory.get(R.memory_key(meta)) == "oMO_v_SWP04"
+    assert await rel.find({**meta, "id": "z" * 22}, skip="oMO_v_SWP04") == "yyyyyyyyyyy"  # celle-là se lit pas : une autre
+    rel = relay([])                                                     # pas dans YouTube Music : YouTube, et on le retient
+    assert await rel.find(meta) == "yyyyyyyyyyy" and rel.memory.get(R.memory_key(meta)) == "yyyyyyyyyyy"
+    rel = relay(None)                                                   # YouTube Music en panne : on redemandera la prochaine fois
+    assert await rel.find(meta) == "yyyyyyyyyyy" and rel.memory.get(R.memory_key(meta)) is None
+
+
+def test_youtube_music_results_are_read(monkeypatch):
+    ytmusicapi = pytest.importorskip("ytmusicapi")
+
+    class Fake:
+        def search(self, query, filter, limit):
+            assert (query, filter) == ("Kaïn Mexico", "songs")
+            return [{"videoId": None, "title": "retirée"},
+                    {"videoId": "mmmmmmmmmmm", "title": "Mexico", "artists": [{"name": "Kaïn"}, {"name": "Ami"}], "duration_seconds": 217}]
+    monkeypatch.setattr(ytmusicapi, "YTMusic", Fake)
+    assert R._search_songs("Kaïn Mexico") == [{"id": "mmmmmmmmmmm", "duration": 217, "title": "Mexico", "channel": "Kaïn, Ami"}]
+
+
 # ---------------------------------------------------------------- le relais
 async def test_prepare_finds_video_and_keeps_metadata(tmp_path):
     rel = R.YoutubeRelay(tmp_path, port=2334, auto_update=False)
